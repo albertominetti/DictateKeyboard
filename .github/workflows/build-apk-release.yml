@@ -1,0 +1,178 @@
+name: Build DictateKeyboard APK
+
+# Builds an installable release APK on every push to main and on demand, then publishes it as a
+# GitHub Release with tag `apk-<date>-<sha>` so the .apk stays downloadable permanently
+# (workflow artifacts expire, release assets do not).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'app/**'
+      - 'lib/**'
+      - 'gradle/**'
+      - 'tools/**'
+      - '*.gradle.kts'
+      - 'gradle.properties'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # The Skia compile plus the Bergamot native build do not fit in the default window on a
+    # shared runner; without this the job is killed while a step is still running.
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Job context
+        run: |
+          echo "runner=${RUNNER_NAME} os=${RUNNER_OS} cpus=$(nproc) mem=$(free -g | awk '/Mem:/{print $2}')GB disk=$(df -h . | awk 'NR==2{print $4}')"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # The runner image already ships the Android SDK. setup-android's default `sdkmanager tools`
+      # step fails now that the legacy tools package is gone, so no packages are requested here.
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: ''
+          log-accepted-android-sdk-licenses: false
+
+      - name: Install NDK and CMake
+        run: |
+          set -euo pipefail
+          ndk=$(sed -n 's/^ndk = "\(.*\)"/\1/p' gradle/tools.versions.toml)
+          cmake=$(sed -n 's/^cmake = "\(.*\)"/\1/p' gradle/tools.versions.toml)
+          sdkmanager --install "ndk;$ndk" "cmake;$cmake"
+
+      # The vendored sherpa-onnx .so/.jar and libdictate_bergamot.so are reproducible build artifacts
+      # and are intentionally not committed (see .gitignore). A release build's verification tasks
+      # refuse to run without them.
+      - name: Vendor native libraries
+        run: |
+          chmod +x gradlew tools/fetch-sherpa-onnx.sh tools/bergamot/build-android.sh tools/release-prep.sh
+          tools/fetch-sherpa-onnx.sh
+          tools/release-prep.sh
+
+      # lintVitalRelease analyses every resource and takes longer than the whole compile on this
+      # runner. The lint gate belongs to the upstream repo's own CI; this workflow only has to
+      # produce an installable APK.
+      - name: Build APK
+        run: |
+          # `tail` cut the stream before Gradle's line-buffered logging flushed it, so nothing the
+          # build printed ever reached the log. Write to a file instead and show the end of it.
+          set -o pipefail
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace \
+            -x lintVitalAnalyzeRelease -x lintVitalReportRelease -x lintVitalRelease 2>&1 | tee gradle-build.log
+          status=${PIPESTATUS[0]}
+          echo "gradle exit: $status"
+          exit "$status"
+
+      - name: Prepare release signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_TYPE_SECRET: ${{ secrets.KEYSTORE_TYPE }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_BASE64:-}" ]; then
+            echo "No KEYSTORE_BASE64 secret: the release build stays unsigned." >&2
+            exit 0
+          fi
+          ext=$(echo "${KEYSTORE_TYPE_SECRET:-JKS}" | tr '[:upper:]' '[:lower:]')
+          [ "$ext" = "pkcs12" ] && ext=p12
+          echo "$KEYSTORE_BASE64" | base64 -d > "keystore.$ext"
+          echo "KEYSTORE_FILE=$GITHUB_WORKSPACE/keystore.$ext" >> "$GITHUB_ENV"
+          echo "KEYSTORE_TYPE=${KEYSTORE_TYPE_SECRET:-JKS}" >> "$GITHUB_ENV"
+          echo "KEYSTORE_PASSWORD=${{ secrets.KEYSTORE_PASSWORD }}" >> "$GITHUB_ENV"
+          echo "KEY_ALIAS=${{ secrets.KEY_ALIAS }}" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=${{ secrets.KEY_PASSWORD }}" >> "$GITHUB_ENV"
+          ls -l "keystore.$ext"
+
+      - name: Report signing state
+        run: |
+          echo "KEYSTORE_FILE=${KEYSTORE_FILE:-<none>}"
+          grep -h "Dictate signing" gradle-build.log || echo "diagnostic line not found in the build log"
+          ls -l app/build/outputs/apk/release/ || true
+
+      - name: Collect APK
+        id: apk
+        run: |
+          set -euo pipefail
+          apk=$(find app/build/outputs/apk/release -name '*.apk' | head -n 1)
+          if [ -z "$apk" ]; then
+            echo "No APK produced" >&2
+            exit 1
+          fi
+          if [ -n "${KEYSTORE_FILE:-}" ]; then
+            signer="signed"
+          else
+            signer="unsigned"
+          fi
+          out="DictateKeyboard-${signer}-${GITHUB_SHA::7}.apk"
+          cp "$apk" "$out"
+          echo "file=$out" >> "$GITHUB_OUTPUT"
+          ls -lh "$out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DictateKeyboard-APK-${{ github.sha }}
+          path: ${{ steps.apk.outputs.file }}
+          retention-days: 14
+
+      - name: Determine release tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="apk-$(date -u +%Y%m%d)-${GITHUB_SHA::7}"
+          # Repeated builds of the same commit on the same day get a suffix.
+          n=1
+          base="$tag"
+          while gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; do
+            n=$((n + 1))
+            tag="${base}-${n}"
+          done
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Create release and attach APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          APK: ${{ steps.apk.outputs.file }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          notes=$(mktemp)
+          {
+            if [ -n "${KEYSTORE_FILE:-}" ]; then
+              echo "Build automatica dell'APK di release, firmato con la chiave in CI."
+            else
+              echo "Build automatica dell'APK di release, senza firma (nessun keystore nei secrets)."
+            fi
+            echo
+            echo "Installazione: \`adb install -r ${APK}\` oppure copia sul telefono e apri il file."
+            echo
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Branch: \`${GITHUB_REF_NAME}\`"
+            echo "- Avviata da: ${GITHUB_ACTOR} (${GITHUB_EVENT_NAME})"
+            echo "- Run: ${GITHUB_SERVER_URL}/${REPO}/actions/runs/${GITHUB_RUN_ID}"
+          } > "$notes"
+          gh release create "$TAG" "$APK" --repo "$REPO" \
+            --title "DictateKeyboard APK ${TAG#apk-}" \
+            --notes-file "$notes" --target "$GITHUB_SHA" \
+            --latest=false
+          gh release view "$TAG" --repo "$REPO" --json url,assets --jq '.url, (.assets[] | "\(.name) \(.size) bytes")'

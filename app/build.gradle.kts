@@ -123,6 +123,12 @@ configure<ApplicationExtension> {
     } else {
         null
     }
+    // CI (build-apk-release.yml) has no keystore.properties: it writes keystore.<ext> from the
+    // KEYSTORE_BASE64 secret and passes the credentials as KEYSTORE_FILE / KEYSTORE_PASSWORD /
+    // KEY_ALIAS / KEY_PASSWORD environment variables. Local release uploads keep using
+    // keystore.properties, which takes precedence.
+    val envKeystoreFile = providers.environmentVariable("KEYSTORE_FILE").orNull
+    val envKeystoreType = providers.environmentVariable("KEYSTORE_TYPE").orNull
     signingConfigs {
         keystoreProps?.let { props ->
             create("release") {
@@ -130,6 +136,15 @@ configure<ApplicationExtension> {
                 storePassword = props.getProperty("storePassword")
                 keyAlias = props.getProperty("keyAlias")
                 keyPassword = props.getProperty("keyPassword")
+            }
+        }
+        if (keystoreProps == null && envKeystoreFile != null) {
+            create("release") {
+                storeFile = file(envKeystoreFile)
+                storeType = envKeystoreType ?: "JKS"
+                storePassword = providers.environmentVariable("KEYSTORE_PASSWORD").orNull
+                keyAlias = providers.environmentVariable("KEY_ALIAS").orNull
+                keyPassword = providers.environmentVariable("KEY_PASSWORD").orNull
             }
         }
     }
@@ -155,8 +170,12 @@ configure<ApplicationExtension> {
         named("release") {
             versionNameSuffix = projectVersionNameSuffix
 
-            if (keystoreProps != null) {
+            if (keystoreProps != null || envKeystoreFile != null) {
+                println("Dictate signing: release keystore from " +
+                    (if (keystoreProps != null) "keystore.properties" else envKeystoreFile))
                 signingConfig = signingConfigs.getByName("release")
+            } else {
+                println("Dictate signing: no keystore, release APK will be unsigned")
             }
 
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
