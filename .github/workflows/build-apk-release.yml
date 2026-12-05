@@ -1,0 +1,153 @@
+name: Build DictateKeyboard APK
+
+# Builds an installable release APK on every push to main and on demand, then publishes it as a
+# GitHub Release with tag `apk-<date>-<sha>` so the .apk stays downloadable permanently
+# (workflow artifacts expire, release assets do not).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'app/**'
+      - 'lib/**'
+      - 'gradle/**'
+      - 'tools/**'
+      - '*.gradle.kts'
+      - 'gradle.properties'
+      - '.github/workflows/build-apk-release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # The Skia compile plus the Bergamot native build do not fit in the default window on a
+    # shared runner; without this the job is killed while a step is still running.
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Job context
+        run: |
+          echo "runner=${RUNNER_NAME} os=${RUNNER_OS} cpus=$(nproc) mem=$(free -g | awk '/Mem:/{print $2}')GB disk=$(df -h . | awk 'NR==2{print $4}')"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # The runner image already ships the Android SDK. setup-android's default `sdkmanager tools`
+      # step fails now that the legacy tools package is gone, so no packages are requested here.
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: ''
+          log-accepted-android-sdk-licenses: false
+
+      - name: Install Android build tools, NDK and CMake
+        run: |
+          set -euo pipefail
+          build_tools=$(sed -n 's/^buildTools = "\(.*\)"/\1/p' gradle/tools.versions.toml)
+          ndk=$(sed -n 's/^ndk = "\(.*\)"/\1/p' gradle/tools.versions.toml)
+          cmake=$(sed -n 's/^cmake = "\(.*\)"/\1/p' gradle/tools.versions.toml)
+          sdkmanager --install "build-tools;$build_tools" "ndk;$ndk" "cmake;$cmake"
+
+      # The vendored sherpa-onnx .so/.jar and libdictate_bergamot.so are reproducible build artifacts
+      # and are intentionally not committed (see .gitignore). A release build's verification tasks
+      # refuse to run without them.
+      - name: Vendor native libraries
+        run: |
+          chmod +x gradlew tools/fetch-sherpa-onnx.sh tools/bergamot/build-android.sh tools/release-prep.sh
+          tools/fetch-sherpa-onnx.sh
+          tools/release-prep.sh
+
+      # lintVitalRelease analyses every resource and takes longer than the whole compile on this
+      # runner. The lint gate belongs to the upstream repo's own CI; this workflow only has to
+      # produce an installable APK.
+      - name: Build signed release APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_TYPE: ${{ secrets.KEYSTORE_TYPE || 'JKS' }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${KEYSTORE_BASE64:?Missing KEYSTORE_BASE64 secret}"
+          : "${KEYSTORE_PASSWORD:?Missing KEYSTORE_PASSWORD secret}"
+          : "${KEY_ALIAS:?Missing KEY_ALIAS secret}"
+          : "${KEY_PASSWORD:?Missing KEY_PASSWORD secret}"
+          KEYSTORE_FILE=$(mktemp "$RUNNER_TEMP/dictate-keystore.XXXXXX")
+          trap 'rm -f -- "$KEYSTORE_FILE"' EXIT
+          export KEYSTORE_FILE
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+          unset KEYSTORE_BASE64
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace \
+            -x lintVitalAnalyzeRelease -x lintVitalReportRelease -x lintVitalRelease
+
+      - name: Verify and collect APK
+        id: apk
+        run: |
+          set -euo pipefail
+          build_tools=$(sed -n 's/^buildTools = "\(.*\)"/\1/p' gradle/tools.versions.toml)
+          apk=app/build/outputs/apk/release/app-release.apk
+          "$ANDROID_HOME/build-tools/$build_tools/apksigner" verify --verbose --print-certs "$apk"
+          out="DictateKeyboard-signed-${GITHUB_SHA::7}.apk"
+          cp "$apk" "$out"
+          echo "file=$out" >> "$GITHUB_OUTPUT"
+          ls -lh "$out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DictateKeyboard-APK-${{ github.sha }}
+          path: ${{ steps.apk.outputs.file }}
+          retention-days: 14
+
+      - name: Determine release tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="apk-$(date -u +%Y%m%d)-${GITHUB_SHA::7}"
+          # Repeated builds of the same commit on the same day get a suffix.
+          n=1
+          base="$tag"
+          while gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; do
+            n=$((n + 1))
+            tag="${base}-${n}"
+          done
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Create release and attach APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          APK: ${{ steps.apk.outputs.file }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          notes=$(mktemp)
+          {
+            echo "This release APK was signed in CI and verified with Android's apksigner."
+            echo
+            echo "Install with \`adb install -r ${APK}\` or open the APK on your phone."
+            echo
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Branch: \`${GITHUB_REF_NAME}\`"
+            echo "- Triggered by: ${GITHUB_ACTOR} (${GITHUB_EVENT_NAME})"
+            echo "- Run: ${GITHUB_SERVER_URL}/${REPO}/actions/runs/${GITHUB_RUN_ID}"
+          } > "$notes"
+          gh release create "$TAG" "$APK" --repo "$REPO" \
+            --title "DictateKeyboard APK ${TAG#apk-}" \
+            --notes-file "$notes" --target "$GITHUB_SHA" \
+            --latest=false
+          gh release view "$TAG" --repo "$REPO" --json url,assets --jq '.url, (.assets[] | "\(.name) \(.size) bytes")'
